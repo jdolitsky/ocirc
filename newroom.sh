@@ -19,7 +19,7 @@
 set -eu
 
 SRC="${OCIRC_IMAGE:-ghcr.io/jdolitsky/ocirc:latest}"
-REG="${OCIRC_REGISTRY:-tmp.cgruser.dev}"
+REG="${OCIRC_REGISTRY:-lockers.cgruser.dev}"
 PLATFORMS="${OCIRC_PLATFORMS:-linux/amd64 linux/arm64}"
 
 if command -v uuidgen >/dev/null 2>&1; then

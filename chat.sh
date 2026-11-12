@@ -13,7 +13,7 @@
 # messages never create tags.
 set -eu
 
-REG="${CHAT_REGISTRY:-tmp.cgruser.dev}"
+REG="${CHAT_REGISTRY:-lockers.cgruser.dev}"
 ROOM_EXPLICIT="${ROOM:+1}"
 ROOM="${ROOM:-lobby}"
 POLL="${POLL_SECONDS:-2}"

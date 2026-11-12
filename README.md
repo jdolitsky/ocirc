@@ -2,7 +2,7 @@
 
 IRC-style chat with no chat server. Clients talk to an anonymous, ephemeral
 OCI registry
-([`tmp.cgruser.dev`](https://edu.chainguard.dev/chainguard/containers/registry/temporary-registry/))
+([`lockers.cgruser.dev`](https://edu.chainguard.dev/chainguard/containers/registry/temporary-registry/))
 and nothing else. There is no websocket, no broker, and no database. All
 state is ordinary registry content: a room is a repo, a message is an OCI
 1.1 referrer artifact, history is one call to the referrers API, and
@@ -15,7 +15,7 @@ API over curl.
           │   push message manifest  │
           ├────────────────────────► │
           │                          │
-          │   tmp.cgruser.dev/<room> │
+          │   lockers.cgruser.dev/<room> │
           │                          │
           ◄──── poll referrers ──────┤
           │     (one GET, inline     │
@@ -36,7 +36,7 @@ or as a plain oneliner (requires
 [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane)):
 
 ```sh
-REPO=tmp.cgruser.dev/$(uuidgen | tr 'A-Z' 'a-z') \
+REPO=lockers.cgruser.dev/$(uuidgen | tr 'A-Z' 'a-z') \
   && for a in amd64 arm64; do crane mutate ghcr.io/jdolitsky/ocirc:latest \
        --platform linux/$a --env OCIRC_REPO=$REPO -t $REPO:$a >/dev/null; done \
   && crane index append -t $REPO:24h -m $REPO:amd64 -m $REPO:arm64 >/dev/null \
@@ -46,14 +46,14 @@ REPO=tmp.cgruser.dev/$(uuidgen | tr 'A-Z' 'a-z') \
 Either way it prints something like:
 
 ```
-docker run -it --rm tmp.cgruser.dev/9f1c2ab4-71d2-4f05-9e57-0c2b9a6f3d11:24h@sha256:ab12...ef90
+docker run -it --rm lockers.cgruser.dev/9f1c2ab4-71d2-4f05-9e57-0c2b9a6f3d11:24h@sha256:ab12...ef90
 ```
 
 Send that line to your friends. That's the entire invite: no accounts, no
 tokens, no env vars, no server to stand up. The pieces of it:
 
 1. **The repo is the room.** The client image is copied into
-   `tmp.cgruser.dev/<room>`, and messages live in the same repo the image
+   `lockers.cgruser.dev/<room>`, and messages live in the same repo the image
    came from. The repo path rides along inside the image env
    (`OCIRC_REPO`), because a running container can't see its own image
    reference. Baking an env var means rewriting each platform's config,
@@ -74,7 +74,7 @@ tokens, no env vars, no server to stand up. The pieces of it:
 
 You can also run `ghcr.io/jdolitsky/ocirc:latest` directly. Messages never
 go to ghcr: with no `OCIRC_REPO` set, the client falls back to the shared
-`lobby` room at `tmp.cgruser.dev/chat/lobby` (or any `-e ROOM=` you pass).
+`lobby` room at `lockers.cgruser.dev/chat/lobby` (or any `-e ROOM=` you pass).
 
 ## Design
 
@@ -85,7 +85,7 @@ involved at all:
 
 | chat concept | OCI concept |
 |---|---|
-| room | repository: `tmp.cgruser.dev/<room>` (client image + messages) |
+| room | repository: `lockers.cgruser.dev/<room>` (client image + messages) |
 | room anchor | one deterministic, untagged artifact manifest |
 | message | untagged artifact manifest with `subject` = the anchor |
 | message body & nick | manifest **annotations** |
@@ -141,7 +141,7 @@ fetches:
 
 ```sh
 curl -s -H 'Authorization: Bearer anonymous' \
-  "https://tmp.cgruser.dev/v2/<room>/referrers/<anchor-digest>" \
+  "https://lockers.cgruser.dev/v2/<room>/referrers/<anchor-digest>" \
   | jq -r '.manifests[].annotations["chat.msg"]'
 ```
 
@@ -159,7 +159,7 @@ referrers listing:
 
 ```sh
 curl -s -X DELETE -H 'Authorization: Bearer anonymous' \
-  "https://tmp.cgruser.dev/v2/<room>/manifests/sha256:<message-digest>"
+  "https://lockers.cgruser.dev/v2/<room>/manifests/sha256:<message-digest>"
 ```
 
 In the client: `/oops` deletes your most recent message, and
@@ -169,7 +169,7 @@ message. Clients that already rendered it keep it on screen.
 
 ### Behavior inherited from the registry
 
-- **Retention.** `tmp.cgruser.dev` expires content automatically (24h
+- **Retention.** `lockers.cgruser.dev` expires content automatically (24h
   max), so a room's history is removed on its own. There is nothing to
   clean up and no way to keep anything longer.
 - **Presence.** There is no roster. "Who's here" means "whoever is
@@ -209,7 +209,7 @@ message. Clients that already rendered it keep it on screen.
 | `SHOW_IDS` | unset | set to `1` to show each message's digest (for `/del`) |
 | `POLL_SECONDS` | `2` | poll interval |
 | `HISTORY` | `20` | messages replayed on join |
-| `CHAT_REGISTRY` | `tmp.cgruser.dev` | any OCI-1.1 registry allowing anonymous push works |
+| `CHAT_REGISTRY` | `lockers.cgruser.dev` | any OCI-1.1 registry allowing anonymous push works |
 
 Interactive sessions are wrapped in `rlwrap`, so incoming messages redraw
 your half-typed line instead of clobbering it, and you get readline editing
