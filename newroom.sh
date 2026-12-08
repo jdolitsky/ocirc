@@ -44,7 +44,7 @@ PLATFORMS="${OCIRC_PLATFORMS:-linux/amd64 linux/arm64}"
 rand_hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
 
 if command -v uuidgen >/dev/null 2>&1; then
-    DEFAULT_ROOM=$(uuidgen | tr 'A-Z' 'a-z')
+    DEFAULT_ROOM=$(uuidgen | tr '[:upper:]' '[:lower:]')
 else
     DEFAULT_ROOM=$(rand_hex 16)
 fi
