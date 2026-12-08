@@ -10,6 +10,15 @@
 # --plain room bakes OCIRC_PLAIN=1 into the image so nobody is asked and
 # the invite alone is enough.
 #
+# By default the client image is copied from ghcr.io. To use your own
+# build with no other registry involved, hand over a saved image:
+#
+#   docker build -t ocirc . && docker save ocirc | ./newroom.sh --from -
+#
+# --from takes a tarball, - for stdin, or an unpacked directory, in OCI
+# layout (what `docker save` writes since Docker 25, and what
+# `docker buildx build -o type=oci` writes).
+#
 # The room repo on the ephemeral registry holds everything: the client
 # image and the messages. Nothing in it is tagged. On the ephemeral
 # registry a tag is what decides how long content lives, and a tag that
@@ -39,14 +48,19 @@ if command -v uuidgen >/dev/null 2>&1; then
 else
     DEFAULT_ROOM=$(rand_hex 16)
 fi
+usage() { echo "usage: newroom [--plain] [--from <oci tarball | dir | ->] [room-name]" >&2; exit 1; }
+
 PLAIN=""
+FROM=""
 ROOM=""
-for arg in "$@"; do
-    case "$arg" in
+while [ $# -gt 0 ]; do
+    case "$1" in
         --plain) PLAIN=1 ;;
-        -*) echo "usage: newroom [--plain] [room-name]" >&2; exit 1 ;;
-        *) ROOM="$arg" ;;
+        --from) [ $# -ge 2 ] || usage; FROM="$2"; shift ;;
+        -*) usage ;;
+        *) ROOM="$1" ;;
     esac
+    shift
 done
 ROOM="${ROOM:-$DEFAULT_ROOM}"
 DST="$REG/$ROOM"
@@ -98,19 +112,51 @@ auth_header() { # $1 = registry, $2 = repo, $3 = actions
     fi
 }
 
-SRC_AUTH=$(auth_header "$SRC_REG" "$SRC_REPO" pull)
+# The client image comes from a registry, or from an OCI layout on disk
+# when --from is given.
+LAYOUT=""
+SRC_AUTH=""
+if [ -n "$FROM" ]; then
+    if [ -d "$FROM" ]; then
+        LAYOUT="$FROM"
+    else
+        LAYOUT="$TMP/layout"
+        mkdir "$LAYOUT"
+        if [ "$FROM" = - ]; then
+            tar -xf - -C "$LAYOUT" || die "cannot unpack the image on stdin"
+        else
+            tar -xf "$FROM" -C "$LAYOUT" || die "cannot unpack $FROM"
+        fi
+    fi
+    [ -f "$LAYOUT/index.json" ] && [ -d "$LAYOUT/blobs/sha256" ] \
+        || die "--from needs an OCI layout (docker save on Docker 25+, or buildx -o type=oci)"
+    SRC="the saved image"
+    SRC_REF=$(jq -r '.manifests[0].digest' "$LAYOUT/index.json")
+else
+    SRC_AUTH=$(auth_header "$SRC_REG" "$SRC_REPO" pull)
+fi
 DST_AUTH=$(auth_header "$REG" "$ROOM" pull,push)
 
+layout_blob() { # $1 = digest, $2 = output file
+    cp "$LAYOUT/blobs/sha256/${1#sha256:}" "$2" 2>/dev/null \
+        || die "the saved image is missing $1"
+}
+
 src_manifest() { # $1 = tag or digest, $2 = output file
+    if [ -n "$LAYOUT" ]; then layout_blob "$1" "$2"; return; fi
     req -L -H "$SRC_AUTH" -H "$ACCEPT" -o "$2" \
         "https://$SRC_REG/v2/$SRC_REPO/manifests/$1" \
         || die "cannot fetch $SRC_REG/$SRC_REPO manifest $1"
 }
 
 src_blob() { # $1 = digest, $2 = output file
-    req -L -H "$SRC_AUTH" -o "$2" \
-        "https://$SRC_REG/v2/$SRC_REPO/blobs/$1" \
-        || die "cannot fetch blob $1"
+    if [ -n "$LAYOUT" ]; then
+        layout_blob "$1" "$2"
+    else
+        req -L -H "$SRC_AUTH" -o "$2" \
+            "https://$SRC_REG/v2/$SRC_REPO/blobs/$1" \
+            || die "cannot fetch blob $1"
+    fi
     [ "sha256:$(sha "$2")" = "$1" ] || die "blob $1 failed its digest check"
 }
 
@@ -164,15 +210,20 @@ src_manifest "$SRC_REF" "$TMP/top"
 
 case "$(jq -r '.mediaType // ""' "$TMP/top")" in
     *index*|*manifest.list*)
+        # A local build usually holds one platform, so platforms the
+        # source doesn't have are skipped, not fatal.
         : > "$TMP/entries"
         for platform in $PLATFORMS; do
             os="${platform%%/*}"
             arch="${platform#*/}"
-            echo "building $platform room image for $DST ..." >&2
             entry=$(jq -c --arg os "$os" --arg arch "$arch" \
                 'first(.manifests[] | select(.platform.os == $os
                     and .platform.architecture == $arch))' "$TMP/top")
-            [ -n "$entry" ] || die "$SRC has no $platform image"
+            if [ -z "$entry" ]; then
+                echo "skipping $platform: $SRC has no image for it" >&2
+                continue
+            fi
+            echo "building $platform room image for $DST ..." >&2
             work="$TMP/$os-$arch"
             mkdir -p "$work"
             src_manifest "$(printf '%s' "$entry" | jq -r '.digest')" "$work/manifest.src"
@@ -181,10 +232,19 @@ case "$(jq -r '.mediaType // ""' "$TMP/top")" in
                 --argjson s "$(size "$work/manifest")" \
                 '{mediaType, digest: $d, size: $s, platform}' >> "$TMP/entries"
         done
-        jq -sc --arg mt "$INDEX_MT" \
-            '{schemaVersion: 2, mediaType: $mt, manifests: .}' \
-            "$TMP/entries" > "$TMP/index"
-        INVITE=$(push_manifest "$TMP/index" "$INDEX_MT")
+        case "$(grep -c . "$TMP/entries" || :)" in
+            0) die "$SRC has no image for any of: $PLATFORMS" ;;
+            # One platform: invite the image itself. With no index in the
+            # way, docker on another architecture can still run it
+            # (emulated) where an index would refuse.
+            1) INVITE=$(jq -r '.digest' "$TMP/entries") ;;
+            *)
+                jq -sc --arg mt "$INDEX_MT" \
+                    '{schemaVersion: 2, mediaType: $mt, manifests: .}' \
+                    "$TMP/entries" > "$TMP/index"
+                INVITE=$(push_manifest "$TMP/index" "$INDEX_MT")
+                ;;
+        esac
         ;;
     *)
         echo "building room image for $DST ..." >&2
