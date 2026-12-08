@@ -2,20 +2,22 @@
 
 IRC-style chat with no chat server. Clients talk to an anonymous, ephemeral
 OCI registry
-([`lockers.cgruser.dev`](https://edu.chainguard.dev/chainguard/containers/registry/temporary-registry/))
+([`tmp.cgruser.dev`](https://edu.chainguard.dev/chainguard/containers/registry/temporary-registry/))
 and nothing else. There is no websocket, no broker, and no database. All
 state is ordinary registry content: a room is a repo, a message is an OCI
 1.1 referrer artifact, history is one call to the referrers API, and
-retention is handled by the registry's TTL. Clients never connect to each
-other, and the client itself is a shell script that speaks the Distribution
-API over curl.
+retention is handled by the registry's TTL. Nothing in a room is tagged,
+not even the client image. Rooms can be encrypted: messages are sealed on
+the client with a room passphrase, so the registry (and anyone who finds
+the room) holds only ciphertext. Clients never connect to each other, and the client
+itself is a shell script that speaks the Distribution API over curl.
 
 ```
   alice ──┐                          ┌── bob
           │   push message manifest  │
           ├────────────────────────► │
           │                          │
-          │   lockers.cgruser.dev/<room> │
+          │   tmp.cgruser.dev/<room> │
           │                          │
           ◄──── poll referrers ──────┤
           │     (one GET, inline     │
@@ -25,56 +27,135 @@ API over curl.
 ## Create a room and invite friends
 
 A room is a repo on the ephemeral registry, and that one repo holds
-everything: the client image and the messages. Create one with the script:
+everything: the client image and the messages. Creating one takes nothing
+but docker. Pick one:
+
+**Encrypted room** (everyone types a shared passphrase when they join):
 
 ```sh
-./newroom.sh            # random uuid room
-./newroom.sh my-room    # named room
+docker run --rm ghcr.io/jdolitsky/ocirc newroom
 ```
 
-or as a plain oneliner (requires
-[`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane)):
+```
+room is ready. a passphrase nobody has used yet: 1dab8f-726ff3-5f2c78-abce72
+share the passphrase somewhere other than where you share this:
+docker run -it --rm tmp.cgruser.dev/9f1c2ab4-71d2-4f05-9e57-0c2b9a6f3d11@sha256:ab12...ef90
+```
+
+Send the `docker run` line to your friends, and send the passphrase some
+other way.
+
+**Unencrypted room** (the invite is all anyone needs, and anyone who finds
+the room can read it):
 
 ```sh
-REPO=lockers.cgruser.dev/$(uuidgen | tr 'A-Z' 'a-z') \
-  && for a in amd64 arm64; do crane mutate ghcr.io/jdolitsky/ocirc:latest \
-       --platform linux/$a --env OCIRC_REPO=$REPO -t $REPO:$a >/dev/null; done \
-  && crane index append -t $REPO:24h -m $REPO:amd64 -m $REPO:arm64 >/dev/null \
-  && echo "docker run -it --rm $REPO:24h@$(crane digest $REPO:24h)"
+docker run --rm ghcr.io/jdolitsky/ocirc newroom --plain
 ```
 
-Either way it prints something like:
-
 ```
-docker run -it --rm lockers.cgruser.dev/9f1c2ab4-71d2-4f05-9e57-0c2b9a6f3d11:24h@sha256:ab12...ef90
+room is ready. it is not encrypted: anyone with this line can read it.
+docker run -it --rm tmp.cgruser.dev/9f1c2ab4-71d2-4f05-9e57-0c2b9a6f3d11@sha256:ab12...ef90
 ```
 
-Send that line to your friends. That's the entire invite: no accounts, no
-tokens, no env vars, no server to stand up. The pieces of it:
+Either command takes a room name as a last argument if you don't want a
+random uuid. From a checkout, `./newroom.sh` and `./newroom.sh --plain` do
+the same and need only `curl` and `jq`.
+
+Or skip room creation and jump straight into a named room under
+`tmp.cgruser.dev/chat/`:
+
+```sh
+# encrypted: prompts for the passphrase
+docker run -it --rm -e ROOM=my-room ghcr.io/jdolitsky/ocirc
+
+# unencrypted: no prompt
+docker run -it --rm -e ROOM=my-room -e OCIRC_PLAIN=1 ghcr.io/jdolitsky/ocirc
+```
+
+There are no accounts, no tokens, and no server to stand up. The pieces of
+an invite:
 
 1. **The repo is the room.** The client image is copied into
-   `lockers.cgruser.dev/<room>`, and messages live in the same repo the image
+   `tmp.cgruser.dev/<room>`, and messages live in the same repo the image
    came from. The repo path rides along inside the image env
    (`OCIRC_REPO`), because a running container can't see its own image
-   reference. Baking an env var means rewriting each platform's config,
-   and `crane mutate` flattens an index to one platform, so the oneliner
-   mutates each platform and reassembles the index with
-   `crane index append`.
-2. **A uuid room name.** Rooms have no access control. The repo name is
-   the only secret, so it should be unguessable.
-3. **The ephemeral registry hosts it all.** Friends pull the client from
-   the same anonymous registry the chat runs on, with no credentials. The
-   `:24h` duration tag means the room's image, like its messages, is gone
-   within 24 hours.
-4. **A pinned digest.** Anyone on the internet can re-push the `:24h` tag
-   at any time. The `@sha256:...` suffix makes Docker verify that your
-   friends run exactly the image you created, regardless of what happens
-   to the tag later. Never share an invite to an anonymous registry
-   without a digest.
+   reference. Baking an env var means rewriting each platform's config
+   blob, then its manifest, then the index that points at them.
+   `newroom.sh` does that with curl and jq against the Distribution API.
+2. **No tags, anywhere.** On the ephemeral registry a tag decides how long
+   content is served, and a stray tag (an earlier version left `:amd64`
+   and `:arm64` behind) can keep a room around after it should be gone.
+   So the image index, both platform images, and every message are pushed
+   by digest. The room's tag list is always empty and nothing in it has a
+   name to hang on to.
+3. **A uuid room name.** Rooms have no access control. The repo name gets
+   you in the door, so it should be unguessable.
+4. **A digest is the only address.** With no tag there is nothing for
+   someone else to re-push. The `@sha256:...` in the invite makes Docker
+   verify that your friends run exactly the image you created.
+5. **A passphrase, shared separately (encrypted rooms).** The invite gets
+   someone to the room. The passphrase is what lets them read it. Anyone
+   holding only the invite sees a room full of stars. The passphrase
+   `newroom` prints is a suggestion: any phrase works, as long as everyone
+   types the same one. A `--plain` room has `OCIRC_PLAIN=1` baked into its
+   image next to `OCIRC_REPO`, so the client never asks.
 
 You can also run `ghcr.io/jdolitsky/ocirc:latest` directly. Messages never
 go to ghcr: with no `OCIRC_REPO` set, the client falls back to the shared
-`lobby` room at `lockers.cgruser.dev/chat/lobby` (or any `-e ROOM=` you pass).
+`lobby` room at `tmp.cgruser.dev/chat/lobby` (or any `-e ROOM=` you pass).
+Type a passphrase at the prompt and you are in that passphrase's corner of
+the lobby; press enter for none and you are in the open one.
+
+## Encryption
+
+Encryption is optional and decided per session. The client asks for the
+room passphrase at startup, with echo off. Press enter (or run a `--plain`
+room, or set `OCIRC_PLAIN=1`) and the session is unencrypted: nick and
+text go into the manifest as readable annotations, the way ocirc
+originally worked. Type a passphrase and everything below applies. From
+it the client derives the session keys, then forgets the passphrase. The keys
+live only in the memory of that container. They are never written to disk
+and never sent anywhere.
+
+| step | how |
+|---|---|
+| key derivation | Argon2id (64 MiB, 3 passes) over the passphrase, salted with the room's repo path, producing 64 bytes |
+| keys | first 32 bytes encrypt, last 32 bytes authenticate |
+| encryption | AES-256-CTR with a fresh random 128-bit IV per message |
+| authentication | HMAC-SHA256 over timestamp, IV and ciphertext (encrypt-then-MAC) |
+| what is sealed | the nick and the text, together, as one small JSON object |
+| what is not | the timestamp (the registry knows when you pushed anyway) and the ciphertext length |
+
+Argon2id is memory-hard, so someone who scrapes a room and tries to guess
+the passphrase offline pays 64 MiB and real CPU time per guess. The salt
+is the repo path, so the same passphrase in a different room is a
+different key.
+
+On receipt the client recomputes the tag before it decrypts anything. A
+message that passes is shown in the clear. A message that fails was sealed
+with a different passphrase, or was tampered with, and is shown as stars:
+
+```
+[18:59:04] <alice> hello from alice
+[18:59:08] <bob> bob here
+[18:59:10] <*****> **********************************************
+```
+
+So a room is visible but not legible. Anyone who finds it can tell that a
+conversation is happening, how many messages there are, when they were
+sent and roughly how long they are. That much is in the referrers listing
+no matter what. Who is talking and what they say stays sealed until you
+have the passphrase. Two groups with two passphrases can even share one
+room and see each other only as stars.
+
+Sessions can mix. Someone without a passphrase sees sealed messages as
+stars and can still post in the open. Someone with a passphrase sees
+those open messages flagged `(not encrypted)`, because anyone could have
+written them.
+
+Bots and pipes pass the passphrase as `-e OCIRC_SECRET=...` instead of
+typing it. With no passphrase and no terminal to ask on, a piped session
+is unencrypted.
 
 ## Design
 
@@ -85,10 +166,11 @@ involved at all:
 
 | chat concept | OCI concept |
 |---|---|
-| room | repository: `lockers.cgruser.dev/<room>` (client image + messages) |
+| room | repository: `tmp.cgruser.dev/<room>` (client image + messages) |
+| client image | untagged image index, pulled by digest |
 | room anchor | one deterministic, untagged artifact manifest |
 | message | untagged artifact manifest with `subject` = the anchor |
-| message body & nick | manifest **annotations** |
+| message body & nick | manifest **annotations**: one encrypted box, or plain nick and text |
 | send | `PUT /v2/<room>/manifests/<digest>` |
 | receive | `GET /v2/<room>/referrers/<anchor>` (annotations come inline) |
 | delete a message | `DELETE /v2/<room>/manifests/<digest>` |
@@ -115,40 +197,45 @@ anchor as its `subject`:
 {
   "schemaVersion": 2,
   "mediaType": "application/vnd.oci.image.manifest.v1+json",
-  "artifactType": "application/vnd.ocirc.msg.v1+json",
+  "artifactType": "application/vnd.ocirc.msg.v2+json",
   "config":  { "...": "empty descriptor" },
   "layers": [{ "...": "empty descriptor" }],
   "subject": { "digest": "sha256:<anchor>", "...": "" },
   "annotations": {
-    "chat.id":   "1792702161-4e13",
-    "chat.ts":   "1792702161",
-    "chat.nick": "alice",
-    "chat.msg":  "hello world"
+    "chat.ts":  "1792702161",
+    "chat.box": "<iv hex>.<ciphertext base64>.<hmac hex>"
   }
 }
 ```
 
-The manifest is pushed **by digest**, not by tag, so messages never appear
-in the tag listing. `chat.id` contains a random component so that two
-messages with identical text still produce distinct digests, which keeps
-digest-level operations (like deletion) scoped to one message.
+Decrypted, `chat.box` is `{"n": "alice", "m": "hello world"}`. An
+unencrypted message carries `chat.nick`, `chat.msg` and a random `chat.id`
+in place of `chat.box`. The
+manifest is pushed **by digest**, not by tag, so messages never appear in
+the tag listing. The random IV (or `chat.id`) means two messages with identical
+text still produce distinct digests, which keeps digest-level operations (like
+deletion) scoped to one message.
 
 ### Receiving
 
 The referrers API returns each referrer's annotations inline, so one GET
-yields every message in the room, body included, with no per-message
-fetches:
+yields every message in the room, sealed body included, with no
+per-message fetches:
 
 ```sh
 curl -s -H 'Authorization: Bearer anonymous' \
-  "https://lockers.cgruser.dev/v2/<room>/referrers/<anchor-digest>" \
-  | jq -r '.manifests[].annotations["chat.msg"]'
+  "https://tmp.cgruser.dev/v2/<room>/referrers/<anchor-digest>" \
+  | jq -r '.manifests[].annotations["chat.box"]'
 ```
+
+For an encrypted room that is everything an outsider can get: timestamps
+and ciphertext. For an unencrypted one, swap `chat.box` for `chat.msg` and
+read along.
 
 Each client keeps one piece of state, in a tmpfs file that dies with the
 container: the set of message digests it has already displayed. Every 2
-seconds it fetches the referrers list, renders the digests it hasn't seen
-(sorted by `chat.ts`), and updates the set. There are no cursors, offsets,
+seconds it fetches the referrers list, decrypts and renders the digests it
+hasn't seen (sorted by `chat.ts`), and updates the set. There are no cursors, offsets,
 or acks, so any number of clients can join and leave without a handshake.
 On join, the client renders the most recent 20 messages as history.
 
@@ -159,7 +246,7 @@ referrers listing:
 
 ```sh
 curl -s -X DELETE -H 'Authorization: Bearer anonymous' \
-  "https://lockers.cgruser.dev/v2/<room>/manifests/sha256:<message-digest>"
+  "https://tmp.cgruser.dev/v2/<room>/manifests/sha256:<message-digest>"
 ```
 
 In the client: `/oops` deletes your most recent message, and
@@ -167,11 +254,16 @@ In the client: `/oops` deletes your most recent message, and
 digests inline). Deletion only affects clients that have not yet seen the
 message. Clients that already rendered it keep it on screen.
 
+Deletion is up to the registry. `tmp.cgruser.dev` currently refuses
+deletes for everyone, so there these commands report a failure and the
+message simply ages out with the rest of the room.
+
 ### Behavior inherited from the registry
 
-- **Retention.** `lockers.cgruser.dev` expires content automatically (24h
-  max), so a room's history is removed on its own. There is nothing to
-  clean up and no way to keep anything longer.
+- **Retention.** `tmp.cgruser.dev` expires content automatically (24h
+  max), so a room's history is removed on its own. Nothing in a room is
+  tagged, so there is nothing to clean up and no tag that could keep any
+  of it around longer.
 - **Presence.** There is no roster. "Who's here" means "whoever is
   polling". Join and leave notices are ordinary messages posted by the
   client.
@@ -181,16 +273,30 @@ message. Clients that already rendered it keep it on screen.
 
 ## Threat model
 
-- **Everything is public.** Anyone who knows or guesses a room name can
-  read the full history within the TTL window without joining, and can
-  post to it. A uuid room name is a bearer token and nothing more.
-- **Nicks are unauthenticated.** Anyone can post under any nick.
-- **Anyone can delete anything.** Manifest deletion is as anonymous as
-  manifest pushing.
-- **Pin digests.** Mutable tags on an anonymous registry carry no trust.
-  The invite format includes a digest for this reason.
-- Don't say anything here you wouldn't put on a billboard with a 24-hour
-  lease.
+- **The room is public. The conversation is too, unless you encrypt
+  it.** Anyone who knows or guesses a room name can list every message
+  within the TTL window and post to it. In an unencrypted room they read
+  everything. In an encrypted one, without the passphrase, all they get is
+  timestamps, sizes and ciphertext.
+- **The passphrase is the whole secret.** Everyone who has it can read
+  everything and post as anyone. A weak passphrase can be guessed offline
+  by someone who saved the ciphertext; Argon2id makes each guess
+  expensive, not impossible. There is no forward secrecy: a passphrase
+  that leaks later opens anything captured earlier.
+- **Nicks are unauthenticated.** Anyone with the passphrase can post
+  under any nick. Anyone without it can add stars or unencrypted
+  messages, which sealed sessions flag as `(not encrypted)`.
+- **Deletion is not yours to control.** On a registry that allows
+  anonymous manifest deletion, anyone can delete anything. On
+  `tmp.cgruser.dev` nobody can.
+- **Pin digests.** The invite is a digest and nothing else, so the client
+  image can't be swapped out from under your friends.
+- **The key is in the container.** It sits in the client's memory and in
+  the arguments of the `openssl` calls it makes. Anyone who can inspect
+  your running container can read your room.
+- Unencrypted, don't say anything you wouldn't put on a billboard with a
+  24-hour lease. Encrypted, pick a passphrase you would not mind
+  defending for that long.
 
 ## Client commands & knobs
 
@@ -206,15 +312,19 @@ message. Clients that already rendered it keep it on screen.
 | `OCIRC_REPO` | baked into room images | full repo holding the room (image + messages) |
 | `ROOM` | `lobby` | fallback room under `<registry>/chat/` for direct runs; overrides `OCIRC_REPO` if set |
 | `NICK` | prompt, or `anon-<rand>` | display name |
+| `OCIRC_SECRET` | prompt | room passphrase, for bots and pipes |
+| `OCIRC_PLAIN` | unset, or baked into `--plain` rooms | set to `1` to skip the passphrase prompt and chat unencrypted |
 | `SHOW_IDS` | unset | set to `1` to show each message's digest (for `/del`) |
 | `POLL_SECONDS` | `2` | poll interval |
 | `HISTORY` | `20` | messages replayed on join |
-| `CHAT_REGISTRY` | `lockers.cgruser.dev` | any OCI-1.1 registry allowing anonymous push works |
+| `CHAT_REGISTRY` | `tmp.cgruser.dev` | any OCI-1.1 registry allowing anonymous push works |
 
 Interactive sessions are wrapped in `rlwrap`, so incoming messages redraw
 your half-typed line instead of clobbering it, and you get readline editing
 plus input history. Piped stdin skips all prompts and rlwrap, so
-`echo hi | docker run --rm -i -e NICK=bot ...` works for bots.
+`echo hi | docker run --rm -i -e NICK=bot ...` works for bots (add
+`-e OCIRC_SECRET=...` for an encrypted room). rlwrap notices the passphrase prompt has echo off and keeps the
+passphrase off the screen and out of the input history.
 
 ## Build it yourself
 
@@ -227,9 +337,10 @@ docker run -it --rm ocirc
 ```
 
 The image is `cgr.dev/chainguard/wolfi-base` plus `curl`, `jq`,
-`coreutils`, and `rlwrap`, and the two shell scripts in this repo, squashed
-to a single layer via a multi-stage build. The client needs no registry
-tooling at all; `crane` is only used on the host by `newroom.sh`. A GitHub
+`coreutils`, `rlwrap`, and `openssl`, and the shell scripts in this repo,
+squashed to a single layer via a multi-stage build. Neither the client nor
+`newroom.sh` needs any registry tooling. To make rooms from your own build,
+push it somewhere and set `OCIRC_IMAGE`. A GitHub
 Action publishes `ghcr.io/jdolitsky/ocirc:latest` (linux/amd64 + arm64) on
 every push to `main`.
 
@@ -248,8 +359,14 @@ meant to be used: artifacts attached to a subject.
 
 **Why doesn't the client need oras or crane?** Everything the client does
 is three HTTP calls: PUT a manifest by digest, GET a referrers list, and
-DELETE a manifest. curl, jq, and sha256sum cover that. The empty config
+DELETE a manifest. curl, jq, and sha256sum cover that, and openssl does
+the encryption. The empty config
 blob is uploaded once per room through the standard two-step blob upload.
+
+**Why not AES-GCM?** The `openssl` command line can't do AEAD ciphers, and
+the client is a shell script. AES-CTR with HMAC-SHA256 in
+encrypt-then-MAC order gives the same guarantees from parts the CLI does
+have.
 
 **What's the message size limit?** Whatever the registry accepts as a
 manifest (annotation values are strings in that JSON). Plenty for chat.

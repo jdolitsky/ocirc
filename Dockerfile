@@ -1,8 +1,9 @@
 FROM cgr.dev/chainguard/wolfi-base:latest AS build
 
-RUN apk add --no-cache curl jq coreutils rlwrap
+RUN apk add --no-cache curl jq coreutils rlwrap openssl
 
 COPY chat.sh /usr/bin/ocirc
+COPY newroom.sh /usr/bin/ocirc-newroom
 COPY entrypoint.sh /usr/bin/ocirc-entrypoint
 
 # Collapse everything into a single layer.

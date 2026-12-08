@@ -3,17 +3,23 @@
 #
 # A room is a repo. Every room contains one deterministic "anchor"
 # artifact, and each message is an empty artifact attached to that anchor
-# as an OCI 1.1 referrer, with the nick and text in manifest annotations.
-# Clients poll the referrers API, which returns every message's
-# annotations inline: reading the whole room is a single GET. The
-# registry's own TTL garbage-collects the conversation.
+# as an OCI 1.1 referrer, with the nick and text sealed inside a manifest
+# annotation. Clients poll the referrers API, which returns every
+# message's annotations inline: reading the whole room is a single GET.
+# The registry's own TTL garbage-collects the conversation.
+#
+# Encryption is optional. Given a room passphrase, the client encrypts
+# every message with a key stretched from it, and the registry (and
+# anyone who finds the room) sees only ciphertext. The passphrase is
+# asked for at startup and never leaves the container. With no
+# passphrase, messages are plain annotations anyone can read.
 #
 # The client speaks the Distribution API directly with curl: no oras, no
 # crane, no docker. Manifests are built with jq and pushed by digest, so
 # messages never create tags.
 set -eu
 
-REG="${CHAT_REGISTRY:-lockers.cgruser.dev}"
+REG="${CHAT_REGISTRY:-tmp.cgruser.dev}"
 ROOM_EXPLICIT="${ROOM:+1}"
 ROOM="${ROOM:-lobby}"
 POLL="${POLL_SECONDS:-2}"
@@ -28,6 +34,20 @@ if [ -z "${NICK:-}" ] && [ "$INTERACTIVE" = 1 ]; then
     IFS= read -r NICK || NICK=""
 fi
 NICK="${NICK:-anon-$(head -c3 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
+
+# The room passphrase, if any. Typed with echo off (rlwrap sees echo is
+# off and keeps it out of the screen and the input history). Bots pass
+# OCIRC_SECRET instead. No passphrase means an unencrypted session; rooms
+# made with `newroom --plain` carry OCIRC_PLAIN so nobody is even asked.
+SECRET="${OCIRC_SECRET:-}"
+unset OCIRC_SECRET
+if [ -z "$SECRET" ] && [ -z "${OCIRC_PLAIN:-}" ] && [ "$INTERACTIVE" = 1 ]; then
+    printf 'room passphrase (enter for none): '
+    stty -echo 2>/dev/null || :
+    IFS= read -r SECRET || SECRET=""
+    stty echo 2>/dev/null || :
+    printf '\n'
+fi
 
 # Room names end up in registry paths, so restrict charset.
 ROOM=$(printf '%s' "$ROOM" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_.-' | cut -c1-40)
@@ -46,7 +66,7 @@ fi
 RPATH="${REPO#*/}"
 
 MANIFEST_MT='application/vnd.oci.image.manifest.v1+json'
-MSG_AT='application/vnd.ocirc.msg.v1+json'
+MSG_AT='application/vnd.ocirc.msg.v2+json'
 
 # The empty descriptor: config and sole layer of every ocirc artifact.
 EMPTY_DIGEST='sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a'
@@ -59,10 +79,59 @@ ANCHOR_JSON='{"schemaVersion":2,"mediaType":"'$MANIFEST_MT'","artifactType":"app
 ANCHOR="sha256:$(printf '%s' "$ANCHOR_JSON" | sha256sum | cut -d' ' -f1)"
 ANCHOR_SIZE=${#ANCHOR_JSON}
 
+hex() { od -An -tx1 | tr -d ' \n'; }
+
+# Stretch the passphrase into 64 bytes of key with Argon2id (memory-hard,
+# so guessing passphrases against a captured room is expensive). The salt
+# is the room's repo: the same passphrase in another room is another key.
+# First half encrypts, second half authenticates. The passphrase itself
+# is dropped as soon as the keys exist. No passphrase, no keys: the
+# session is unencrypted.
+ENC_KEY=""
+MAC_KEY=""
+if [ -n "$SECRET" ]; then
+    KEYS=$(openssl kdf -keylen 64 \
+        -kdfopt "hexpass:$(printf '%s' "$SECRET" | hex)" \
+        -kdfopt "hexsalt:$(printf 'ocirc/v2/%s' "$REPO" | hex)" \
+        -kdfopt iter:3 -kdfopt memcost:65536 -kdfopt lanes:1 \
+        ARGON2ID | tr -d ':\n' | tr 'A-F' 'a-f')
+    [ "${#KEYS}" = 128 ] || { echo "could not derive the room key" >&2; exit 1; }
+    ENC_KEY=$(printf '%s' "$KEYS" | cut -c1-64)
+    MAC_KEY=$(printf '%s' "$KEYS" | cut -c65-128)
+    unset KEYS
+fi
+unset SECRET
+
+mac() { # stdin -> hex HMAC-SHA256
+    openssl dgst -sha256 -mac HMAC -macopt "hexkey:$MAC_KEY" -r | cut -d' ' -f1
+}
+
+# AES-256-CTR under a fresh random IV, then HMAC-SHA256 over the
+# timestamp, IV and ciphertext (encrypt-then-MAC). Echoes iv.ct.tag.
+seal() { # $1 = ts, $2 = plaintext
+    iv=$(head -c16 /dev/urandom | hex)
+    ct=$(printf '%s' "$2" | openssl enc -aes-256-ctr -K "$ENC_KEY" -iv "$iv" | base64 -w0)
+    echo "$iv.$ct.$(printf '%s.%s.%s' "$1" "$iv" "$ct" | mac)"
+}
+
+# The tag is checked before anything is decrypted. A box that fails the
+# check was sealed with a different passphrase (or tampered with) and
+# stays shut. Echoes the plaintext.
+unseal() { # $1 = ts, $2 = iv.ct.tag
+    iv="${2%%.*}"
+    rest="${2#*.}"
+    ct="${rest%%.*}"
+    tag="${rest#*.}"
+    [ "${#tag}" = 64 ] || return 1
+    [ "$(printf '%s.%s.%s' "$1" "$iv" "$ct" | mac)" = "$tag" ] || return 1
+    printf '%s' "$ct" | base64 -d 2>/dev/null \
+        | openssl enc -d -aes-256-ctr -K "$ENC_KEY" -iv "$iv" 2>/dev/null
+}
+
 STATE=$(mktemp -d)
 LAST_DIGEST=""
 POLL_PID=""
-trap 'kill "$POLL_PID" 2>/dev/null; rm -rf "$STATE"' EXIT INT TERM
+trap 'kill "$POLL_PID" 2>/dev/null; stty echo 2>/dev/null; rm -rf "$STATE"' EXIT INT TERM
 # The seen file is never empty (awk's NR==FNR idiom breaks on empty files).
 echo '__none__' > "$STATE/seen"
 
@@ -97,17 +166,27 @@ put_manifest() { # $1 = manifest json; echoes its digest
 
 post() {
     ts=$(date +%s)
+    # Sealed sessions put nick and text in one encrypted annotation.
+    # Unencrypted ones put them in the open, with a random id so two
+    # identical messages still get distinct digests.
+    if [ -n "$ENC_KEY" ]; then
+        box=$(seal "$ts" "$(jq -nc --arg n "$NICK" --arg m "$1" '{n: $n, m: $m}')")
+        payload=$(jq -nc --arg ts "$ts" --arg box "$box" \
+            '{"chat.ts": $ts, "chat.box": $box}')
+    else
+        payload=$(jq -nc --arg ts "$ts" --arg nick "$NICK" --arg msg "$1" \
+            --arg id "$ts-$(head -c4 /dev/urandom | hex)" \
+            '{"chat.id": $id, "chat.ts": $ts, "chat.nick": $nick, "chat.msg": $msg}')
+    fi
     m=$(jq -nc \
         --argjson empty "$EMPTY" \
         --arg mt "$MANIFEST_MT" --arg at "$MSG_AT" \
         --arg anchor "$ANCHOR" --argjson asize "$ANCHOR_SIZE" \
-        --arg id "$ts-$(head -c2 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
-        --arg ts "$ts" --arg nick "$NICK" --arg msg "$1" \
+        --argjson payload "$payload" \
         '{schemaVersion: 2, mediaType: $mt, artifactType: $at,
           config: $empty, layers: [$empty],
           subject: {mediaType: $mt, digest: $anchor, size: $asize},
-          annotations: {"chat.id": $id, "chat.ts": $ts,
-                        "chat.nick": $nick, "chat.msg": $msg}}')
+          annotations: $payload}')
     if d=$(put_manifest "$m"); then
         LAST_DIGEST="$d"
     else
@@ -134,14 +213,54 @@ render() { # stdin: digest<TAB>ts<TAB>nick<TAB>msg lines, chronological
 
 # One GET returns every message with its annotations inline. The + in the
 # artifactType must be %-encoded or it decodes as a space in the query.
+# Rows are digest<TAB>ts<TAB>box<TAB>nick<TAB>msg. A sealed message has a
+# box and "-" for nick and msg; an unencrypted one has "-" for the box.
+# Anything whose fields are not shaped like ours is dropped here.
 MSG_AT_ENC=$(printf '%s' "$MSG_AT" | sed 's/+/%2B/g')
 fetch() {
     curl -sf -H "$AUTH" \
         "https://$REG/v2/$RPATH/referrers/$ANCHOR?artifactType=$MSG_AT_ENC" \
-        | jq -r '.manifests[]? | [.digest,
-            (.annotations["chat.ts"] // "0"),
-            (.annotations["chat.nick"] // "???"),
-            (.annotations["chat.msg"] // "")] | @tsv'
+        | jq -r 'def clean: tostring | gsub("\\p{Cc}"; "");
+            def or_dash: if . == "" then "-" else . end;
+            .manifests[]? | (.annotations // {}) as $a
+            | [.digest, ($a["chat.ts"] // ""), ($a["chat.box"] // "-")]
+              + (if $a["chat.box"] then ["-", "-"]
+                 else [($a["chat.nick"] // "" | clean | or_dash),
+                       ($a["chat.msg"] // "" | clean | or_dash)] end)
+            | select((.[1] | test("^[0-9]{1,12}$"))
+                and (.[2] | test("^(-|[0-9a-f]{32}\\.[A-Za-z0-9+/=]+\\.[0-9a-f]{64})$")))
+            | @tsv'
+}
+
+# stdin: rows from fetch. stdout: digest<TAB>ts<TAB>nick<TAB>msg.
+#  - An unencrypted message passes through. In a sealed session it is
+#    flagged, since anyone could have posted it.
+#  - A sealed message that opens with this session's key comes out in the
+#    clear (control characters stripped).
+#  - A sealed message that stays shut still comes out, as stars: you can
+#    see that someone said something and when, and nothing else. The star
+#    count follows the ciphertext length, which is all anyone without the
+#    key has.
+STARS='************************************************************'
+open_rows() {
+    while IFS="$(printf '\t')" read -r d ts box nick msg; do
+        if [ "$box" = - ]; then
+            [ -z "$ENC_KEY" ] || msg="$msg \\033[90m(not encrypted)\\033[0m"
+            printf '%s\t%s\t%s\t%s\n' "$d" "$ts" "$nick" "$msg"
+        elif [ -n "$ENC_KEY" ] && plain=$(unseal "$ts" "$box") && row=$(printf '%s' "$plain" \
+            | jq -er --arg d "$d" --arg ts "$ts" \
+                'def clean: tostring | gsub("\\p{Cc}"; "");
+                 [$d, $ts, (.n | clean), (.m | clean)] | @tsv' 2>/dev/null); then
+            printf '%s\n' "$row"
+        else
+            ct="${box#*.}"
+            ct="${ct%.*}"
+            n=$(( ${#ct} * 3 / 4 - 20 ))
+            [ "$n" -ge 3 ] || n=3
+            [ "$n" -le 60 ] || n=60
+            printf '%s\t%s\t*****\t%s\n' "$d" "$ts" "$(printf '%s' "$STARS" | cut -c1-"$n")"
+        fi
+    done
 }
 
 poller() {
@@ -154,13 +273,16 @@ poller() {
             if [ "$first" = 1 ]; then
                 tail -n "$HISTORY" "$STATE/new" > "$STATE/replay"
                 mv "$STATE/replay" "$STATE/new"
-                first=0
             fi
-            if [ -s "$STATE/new" ]; then
+            # Only rows not shown before get here, so each message is
+            # decrypted once.
+            open_rows < "$STATE/new" > "$STATE/open"
+            if [ -s "$STATE/open" ]; then
                 clearline
-                render < "$STATE/new"
+                render < "$STATE/open"
                 prompt
             fi
+            first=0
             { echo '__none__'; cut -f1 "$STATE/now"; } > "$STATE/seen.next"
             mv "$STATE/seen.next" "$STATE/seen"
         fi
@@ -173,7 +295,13 @@ ensure_empty_blob || { echo "cannot reach $REPO" >&2; exit 1; }
 put_manifest "$ANCHOR_JSON" >/dev/null || { echo "cannot create room in $REPO" >&2; exit 1; }
 
 say "ocirc — room '$ROOM' on $REG as <$NICK>"
-say "everything here is public and evaporates within 24h."
+if [ -n "$ENC_KEY" ]; then
+    say "messages are sealed with your passphrase and evaporate within 24h."
+    say "anything sealed with a different passphrase shows up as stars."
+else
+    say "this session is not encrypted: what you say is public, and evaporates within 24h."
+    say "messages sealed with a passphrase show up as stars."
+fi
 say "/quit leave · /oops delete your last message · /del <digest> delete by digest"
 poller &
 POLL_PID=$!
