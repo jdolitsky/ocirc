@@ -1,12 +1,13 @@
 #!/bin/sh
 # ocirc — serverless IRC-style chat over an OCI registry.
 #
-# A room is a repo. Every room contains one deterministic "anchor"
-# artifact, and each message is an empty artifact attached to that anchor
-# as an OCI 1.1 referrer, with the nick and text sealed inside a manifest
-# annotation. Clients poll the referrers API, which returns every
-# message's annotations inline: reading the whole room is a single GET.
-# The registry's own TTL garbage-collects the conversation.
+# A room is a repo. For every hour of the clock a room has one
+# deterministic "anchor" artifact, and each message is an empty artifact
+# attached to the current hour's anchor as an OCI 1.1 referrer, with the
+# nick and text inside manifest annotations. Clients poll the referrers
+# API, which returns every message's annotations inline: reading an hour
+# of the room is a single GET. The registry's own TTL garbage-collects
+# the conversation, an hour at a time.
 #
 # Encryption is optional. Given a room passphrase, the client encrypts
 # every message with a key stretched from it, and the registry (and
@@ -24,6 +25,9 @@ ROOM_EXPLICIT="${ROOM:+1}"
 ROOM="${ROOM:-lobby}"
 POLL="${POLL_SECONDS:-2}"
 HISTORY="${HISTORY:-20}"
+HISTORY_HOURS="${HISTORY_HOURS:-24}"
+case "$HISTORY_HOURS" in ''|*[!0-9]*) HISTORY_HOURS=24 ;; esac
+[ "$HISTORY_HOURS" -le 48 ] || HISTORY_HOURS=48
 
 INTERACTIVE=0
 [ -t 0 ] && INTERACTIVE=1
@@ -50,7 +54,7 @@ if [ -z "$SECRET" ] && [ -z "${OCIRC_PLAIN:-}" ] && [ "$INTERACTIVE" = 1 ]; then
 fi
 
 # Room names end up in registry paths, so restrict charset.
-ROOM=$(printf '%s' "$ROOM" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_.-' | cut -c1-40)
+ROOM=$(printf '%s' "$ROOM" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_.-' | cut -c1-40)
 [ -n "$ROOM" ] || { echo "invalid room name" >&2; exit 1; }
 
 # Room images made by newroom.sh carry their own repo in OCIRC_REPO: the
@@ -70,14 +74,24 @@ MSG_AT='application/vnd.ocirc.msg.v2+json'
 
 # The empty descriptor: config and sole layer of every ocirc artifact.
 EMPTY_DIGEST='sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a'
-EMPTY='{"mediaType":"application/vnd.oci.empty.v1+json","digest":"'$EMPTY_DIGEST'","size":2,"data":"e30="}'
+EMPTY=$(printf '{"mediaType":"application/vnd.oci.empty.v1+json","digest":"%s","size":2,"data":"e30="}' "$EMPTY_DIGEST")
 
-# Every room shares one anchor: a byte-identical artifact manifest, so its
-# digest is the same in every repo. Kept as a literal (not generated) so
-# every client version agrees on the digest.
-ANCHOR_JSON='{"schemaVersion":2,"mediaType":"'$MANIFEST_MT'","artifactType":"application/vnd.ocirc.room.v1+json","config":'$EMPTY',"layers":['$EMPTY']}'
-ANCHOR="sha256:$(printf '%s' "$ANCHOR_JSON" | sha256sum | cut -d' ' -f1)"
-ANCHOR_SIZE=${#ANCHOR_JSON}
+# Messages hang off an anchor, and a registry may keep an anchor and
+# everything attached to it alive together. One anchor per room would let
+# a room that never goes quiet keep its whole history alive. So the
+# anchor rotates every hour: each hour of conversation is its own small
+# group that ages out on its own, however busy the room stays.
+#
+# An hour's anchor is a fixed artifact manifest that differs only in its
+# hour number, so every client computes the same digest for the same
+# hour with no coordination. This is protocol, not a knob: clients that
+# disagreed on it would not see each other.
+BUCKET_SECONDS=3600
+anchor_json() { # $1 = hour number (unix time / 3600)
+    printf '{"schemaVersion":2,"mediaType":"%s","artifactType":"application/vnd.ocirc.room.v2+json","config":%s,"layers":[%s],"annotations":{"chat.hour":"%s"}}' \
+        "$MANIFEST_MT" "$EMPTY" "$EMPTY" "$1"
+}
+anchor_digest() { echo "sha256:$(anchor_json "$1" | sha256sum | cut -d' ' -f1)"; }
 
 hex() { od -An -tx1 | tr -d ' \n'; }
 
@@ -130,8 +144,9 @@ unseal() { # $1 = ts, $2 = iv.ct.tag
 
 STATE=$(mktemp -d)
 LAST_DIGEST=""
+ANCHORED=""
 POLL_PID=""
-trap 'kill "$POLL_PID" 2>/dev/null; stty echo 2>/dev/null; rm -rf "$STATE"' EXIT INT TERM
+trap 'kill "$POLL_PID" 2>/dev/null || :; stty echo 2>/dev/null || :; rm -rf "$STATE"' EXIT INT TERM
 # The seen file is never empty (awk's NR==FNR idiom breaks on empty files).
 echo '__none__' > "$STATE/seen"
 
@@ -164,8 +179,23 @@ put_manifest() { # $1 = manifest json; echoes its digest
     echo "$d"
 }
 
+# The anchor for an hour has to exist before messages can point at it.
+# Each client pushes it the first time it posts in that hour; the content
+# is byte-identical for everyone, so repeats are harmless.
+ensure_anchor() { # $1 = hour number
+    [ "$ANCHORED" = "$1" ] && return 0
+    put_manifest "$(anchor_json "$1")" >/dev/null || return 1
+    ANCHORED="$1"
+}
+
 post() {
     ts=$(date +%s)
+    hour=$((ts / BUCKET_SECONDS))
+    if ! ensure_anchor "$hour"; then
+        say "!! failed to send (registry hiccup, try again)"
+        return 0
+    fi
+    anchor=$(anchor_json "$hour")
     # Sealed sessions put nick and text in one encrypted annotation.
     # Unencrypted ones put them in the open, with a random id so two
     # identical messages still get distinct digests.
@@ -181,7 +211,7 @@ post() {
     m=$(jq -nc \
         --argjson empty "$EMPTY" \
         --arg mt "$MANIFEST_MT" --arg at "$MSG_AT" \
-        --arg anchor "$ANCHOR" --argjson asize "$ANCHOR_SIZE" \
+        --arg anchor "$(anchor_digest "$hour")" --argjson asize "${#anchor}" \
         --argjson payload "$payload" \
         '{schemaVersion: 2, mediaType: $mt, artifactType: $at,
           config: $empty, layers: [$empty],
@@ -195,12 +225,14 @@ post() {
 }
 
 unsend() { # $1 = message digest
-    if curl -sf -o /dev/null -X DELETE -H "$AUTH" \
-        "https://$REG/v2/$RPATH/manifests/$1"; then
-        say "deleted ${1#sha256:} (clients that already saw it keep it on screen)"
-    else
-        say "!! could not delete $1 (already gone?)"
-    fi
+    code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "$AUTH" \
+        "https://$REG/v2/$RPATH/manifests/$1") || code=000
+    case "$code" in
+        2*) say "deleted ${1#sha256:} (clients that already saw it keep it on screen)" ;;
+        401|403|405) say "!! $REG does not allow deleting. the message will expire with the rest of the room." ;;
+        404) say "!! $1 is already gone" ;;
+        *) say "!! could not delete $1 (registry hiccup, try again)" ;;
+    esac
 }
 
 render() { # stdin: digest<TAB>ts<TAB>nick<TAB>msg lines, chronological
@@ -211,15 +243,16 @@ render() { # stdin: digest<TAB>ts<TAB>nick<TAB>msg lines, chronological
     done
 }
 
-# One GET returns every message with its annotations inline. The + in the
+# One GET per hour returns that hour's messages with their annotations
+# inline. The + in the
 # artifactType must be %-encoded or it decodes as a space in the query.
 # Rows are digest<TAB>ts<TAB>box<TAB>nick<TAB>msg. A sealed message has a
 # box and "-" for nick and msg; an unencrypted one has "-" for the box.
 # Anything whose fields are not shaped like ours is dropped here.
 MSG_AT_ENC=$(printf '%s' "$MSG_AT" | sed 's/+/%2B/g')
-fetch() {
+fetch() { # $1 = hour number
     curl -sf -H "$AUTH" \
-        "https://$REG/v2/$RPATH/referrers/$ANCHOR?artifactType=$MSG_AT_ENC" \
+        "https://$REG/v2/$RPATH/referrers/$(anchor_digest "$1")?artifactType=$MSG_AT_ENC" \
         | jq -r 'def clean: tostring | gsub("\\p{Cc}"; "");
             def or_dash: if . == "" then "-" else . end;
             .manifests[]? | (.annotations // {}) as $a
@@ -263,46 +296,65 @@ open_rows() {
     done
 }
 
+# Each pass reads the hour before, the current hour and the hour after,
+# which covers messages landing around the turn of the hour and clients
+# whose clocks are a little off. The first pass also reads the earlier
+# hours (HISTORY_HOURS of them) so there is history to replay.
 poller() {
     first=1
     while :; do
-        if fetch | sort > "$STATE/now"; then
-            awk -F'\t' 'NR==FNR{seen[$1];next} !($1 in seen)' \
-                "$STATE/seen" "$STATE/now" \
-                | sort -t"$(printf '\t')" -k2,2n > "$STATE/new"
-            if [ "$first" = 1 ]; then
-                tail -n "$HISTORY" "$STATE/new" > "$STATE/replay"
-                mv "$STATE/replay" "$STATE/new"
-            fi
-            # Only rows not shown before get here, so each message is
-            # decrypted once.
-            open_rows < "$STATE/new" > "$STATE/open"
-            if [ -s "$STATE/open" ]; then
-                clearline
-                render < "$STATE/open"
-                prompt
-            fi
-            first=0
-            { echo '__none__'; cut -f1 "$STATE/now"; } > "$STATE/seen.next"
-            mv "$STATE/seen.next" "$STATE/seen"
+        hour=$(( $(date +%s) / BUCKET_SECONDS ))
+        : > "$STATE/now"
+        if [ "$first" = 1 ]; then
+            # All at once, so joining a quiet room is not a slow walk.
+            h=$((hour + 1))
+            while [ "$h" -ge $((hour - HISTORY_HOURS)) ]; do
+                fetch "$h" > "$STATE/hour.$h" 2>/dev/null &
+                h=$((h - 1))
+            done
+            wait
+            cat "$STATE"/hour.* > "$STATE/now"
+            rm -f "$STATE"/hour.*
+        else
+            for h in $((hour - 1)) "$hour" $((hour + 1)); do
+                fetch "$h" >> "$STATE/now" || :
+            done
         fi
+        awk -F'\t' 'NR==FNR{seen[$1];next} !($1 in seen)' \
+            "$STATE/seen" "$STATE/now" \
+            | sort -t"$(printf '\t')" -k2,2n > "$STATE/new"
+        if [ "$first" = 1 ]; then
+            tail -n "$HISTORY" "$STATE/new" > "$STATE/replay"
+            mv "$STATE/replay" "$STATE/new"
+        fi
+        # Only rows not shown before get here, so each message is
+        # decrypted once.
+        open_rows < "$STATE/new" > "$STATE/open"
+        if [ -s "$STATE/open" ]; then
+            clearline
+            render < "$STATE/open"
+            prompt
+        fi
+        first=0
+        { cat "$STATE/seen"; cut -f1 "$STATE/now"; } | sort -u > "$STATE/seen.next"
+        mv "$STATE/seen.next" "$STATE/seen"
         sleep "$POLL"
     done
 }
 
 # Joining creates the room if needed: the anchor push is idempotent.
 ensure_empty_blob || { echo "cannot reach $REPO" >&2; exit 1; }
-put_manifest "$ANCHOR_JSON" >/dev/null || { echo "cannot create room in $REPO" >&2; exit 1; }
+ensure_anchor "$(( $(date +%s) / BUCKET_SECONDS ))" || { echo "cannot create room in $REPO" >&2; exit 1; }
 
 say "ocirc — room '$ROOM' on $REG as <$NICK>"
 if [ -n "$ENC_KEY" ]; then
-    say "messages are sealed with your passphrase and evaporate within 24h."
+    say "messages are sealed with your passphrase and evaporate about a day after they are sent."
     say "anything sealed with a different passphrase shows up as stars."
 else
-    say "this session is not encrypted: what you say is public, and evaporates within 24h."
+    say "this session is not encrypted: what you say is public, and evaporates in about a day."
     say "messages sealed with a passphrase show up as stars."
 fi
-say "/quit leave · /oops delete your last message · /del <digest> delete by digest"
+say "/quit leave · /help commands"
 poller &
 POLL_PID=$!
 
@@ -318,6 +370,11 @@ while prompt; IFS= read -r line; do
                 say "nothing of yours to delete"
             fi ;;
         /del\ *) unsend "${line#/del }" ;;
+        /help)
+            say "/quit            leave"
+            say "/oops            delete the last message you sent (if the registry allows deleting)"
+            say "/del <digest>    delete any message by digest (run with SHOW_IDS=1 to see digests)"
+            say "/who             why there is no roster" ;;
         /who|/names) say "(no roster — presence is just whoever is polling)" ;;
         /*) say "unknown command: $line" ;;
         *) post "$line" ;;

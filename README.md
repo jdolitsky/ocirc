@@ -5,8 +5,8 @@ OCI registry
 ([`tmp.cgruser.dev`](https://edu.chainguard.dev/chainguard/containers/registry/temporary-registry/))
 and nothing else. There is no websocket, no broker, and no database. All
 state is ordinary registry content: a room is a repo, a message is an OCI
-1.1 referrer artifact, history is one call to the referrers API, and
-retention is handled by the registry's TTL. Nothing in a room is tagged,
+1.1 referrer artifact, an hour of history is one call to the referrers
+API, and retention is handled by the registry's TTL. Nothing in a room is tagged,
 not even the client image. Rooms can be encrypted: messages are sealed on
 the client with a room passphrase, so the registry (and anyone who finds
 the room) holds only ciphertext. Clients never connect to each other, and the client
@@ -184,24 +184,33 @@ involved at all:
 |---|---|
 | room | repository: `tmp.cgruser.dev/<room>` (client image + messages) |
 | client image | untagged image index, pulled by digest |
-| room anchor | one deterministic, untagged artifact manifest |
-| message | untagged artifact manifest with `subject` = the anchor |
+| room anchor | one deterministic, untagged artifact manifest per clock hour |
+| message | untagged artifact manifest with `subject` = the current hour's anchor |
 | message body & nick | manifest **annotations**: one encrypted box, or plain nick and text |
 | send | `PUT /v2/<room>/manifests/<digest>` |
-| receive | `GET /v2/<room>/referrers/<anchor>` (annotations come inline) |
+| receive | `GET /v2/<room>/referrers/<hour anchor>` (annotations come inline) |
 | delete a message | `DELETE /v2/<room>/manifests/<digest>` |
 | ordering | `chat.ts` annotation, sorted client-side |
 | room creation | implicit: the anchor push is idempotent |
-| retention / GC | the registry's own TTL (everything ≤ 24h) |
+| retention / GC | the registry's own TTL, one hour of conversation at a time |
 
 ### The room anchor
 
-Referrers attach to a subject manifest, so every room needs exactly one
-manifest for messages to point at. The anchor is an empty artifact whose
-bytes are a fixed literal in the client, which makes its digest identical
-in every room and across every client. Each client pushes it on join;
-since the content is byte-identical, the push is an idempotent no-op after
-the first. Whoever joins first creates the room.
+Referrers attach to a subject manifest, so messages need a manifest to
+point at. The anchor is an empty artifact whose bytes are a fixed template
+with one variable: the hour number (unix time divided by 3600). Every
+client computes the same anchor digest for the same hour with no
+coordination, in every room. A client pushes the hour's anchor the first
+time it posts in that hour; since the content is byte-identical, repeats
+are harmless. Whoever joins first creates the room.
+
+Why one anchor per hour and not one per room: a registry is free to keep a
+subject and everything attached to it alive as one group. With a single
+anchor, a room that never goes quiet could keep its entire history alive
+for as long as people keep talking. With hourly anchors each hour of
+conversation is its own small group. Once the hour is over nothing new is
+added to it, so it ages out on schedule no matter how busy the room is
+later.
 
 ### Message format
 
@@ -216,7 +225,7 @@ anchor as its `subject`:
   "artifactType": "application/vnd.ocirc.msg.v2+json",
   "config":  { "...": "empty descriptor" },
   "layers": [{ "...": "empty descriptor" }],
-  "subject": { "digest": "sha256:<anchor>", "...": "" },
+  "subject": { "digest": "sha256:<this hour's anchor>", "...": "" },
   "annotations": {
     "chat.ts":  "1792702161",
     "chat.box": "<iv hex>.<ciphertext base64>.<hmac hex>"
@@ -235,12 +244,12 @@ deletion) scoped to one message.
 ### Receiving
 
 The referrers API returns each referrer's annotations inline, so one GET
-yields every message in the room, sealed body included, with no
+yields every message in an hour of the room, sealed body included, with no
 per-message fetches:
 
 ```sh
 curl -s -H 'Authorization: Bearer anonymous' \
-  "https://tmp.cgruser.dev/v2/<room>/referrers/<anchor-digest>" \
+  "https://tmp.cgruser.dev/v2/<room>/referrers/<hour-anchor-digest>" \
   | jq -r '.manifests[].annotations["chat.box"]'
 ```
 
@@ -250,10 +259,13 @@ read along.
 
 Each client keeps one piece of state, in a tmpfs file that dies with the
 container: the set of message digests it has already displayed. Every 2
-seconds it fetches the referrers list, decrypts and renders the digests it
-hasn't seen (sorted by `chat.ts`), and updates the set. There are no cursors, offsets,
+seconds it fetches the referrers of three anchors (the previous hour, this
+hour and the next, which covers the turn of the hour and clocks that are a
+little off), decrypts and renders the digests it hasn't seen (sorted by
+`chat.ts`), and updates the set. There are no cursors, offsets,
 or acks, so any number of clients can join and leave without a handshake.
-On join, the client renders the most recent 20 messages as history.
+On join, the client reads the last 24 hours of anchors in parallel and
+renders the most recent 20 messages as history.
 
 ### Deleting messages
 
@@ -270,16 +282,21 @@ In the client: `/oops` deletes your most recent message, and
 digests inline). Deletion only affects clients that have not yet seen the
 message. Clients that already rendered it keep it on screen.
 
-Deletion is up to the registry. `tmp.cgruser.dev` currently refuses
-deletes for everyone, so there these commands report a failure and the
-message simply ages out with the rest of the room.
+Deletion is up to the registry. `tmp.cgruser.dev` refuses deletes for
+everyone, so there the client says so and the message simply ages out
+with the rest of the room.
 
 ### Behavior inherited from the registry
 
-- **Retention.** `tmp.cgruser.dev` expires content automatically (24h
-  max), so a room's history is removed on its own. Nothing in a room is
-  tagged, so there is nothing to clean up and no tag that could keep any
-  of it around longer.
+- **Retention.** `tmp.cgruser.dev` expires content automatically, about
+  24 hours after it was last written. Nothing in a room is tagged, so no
+  tag can keep anything around longer, and the hourly anchors mean a busy
+  room cannot keep old hours alive either. A message is gone roughly a
+  day after the hour it was sent in. The room's client image is written
+  once, so the invite stops working about a day after the room was made.
+  The registry's shorter tag lifetimes (`:1h` and so on) only apply to
+  tags, so they don't apply here: a day is the one lifetime untagged
+  content gets.
 - **Presence.** There is no roster. "Who's here" means "whoever is
   polling". Join and leave notices are ordinary messages posted by the
   client.
@@ -319,8 +336,9 @@ message simply ages out with the rest of the room.
 | command | |
 |---|---|
 | `/quit` | leave (posts a departure message) |
-| `/oops` | delete the last message you sent |
-| `/del <digest>` | delete any message by digest |
+| `/help` | list the commands |
+| `/oops` | delete the last message you sent (if the registry allows deleting) |
+| `/del <digest>` | delete any message by digest (if the registry allows deleting) |
 | `/who` | explains why there's no roster |
 
 | env | default | |
@@ -333,6 +351,7 @@ message simply ages out with the rest of the room.
 | `SHOW_IDS` | unset | set to `1` to show each message's digest (for `/del`) |
 | `POLL_SECONDS` | `2` | poll interval |
 | `HISTORY` | `20` | messages replayed on join |
+| `HISTORY_HOURS` | `24` | how many hours back to look for that history |
 | `CHAT_REGISTRY` | `tmp.cgruser.dev` | any OCI-1.1 registry allowing anonymous push works |
 
 Interactive sessions are wrapped in `rlwrap`, so incoming messages redraw
@@ -361,6 +380,18 @@ build somewhere and set `OCIRC_IMAGE`. A GitHub
 Action publishes `ghcr.io/jdolitsky/ocirc:latest` (linux/amd64 + arm64) on
 every push to `main`.
 
+## Tests
+
+`test/smoke.sh` runs the whole thing against the live registry: it makes
+rooms from a local build, checks they have no tags, and has clients with
+and without the passphrase talk to each other.
+
+```sh
+docker build -t ocirc . && test/smoke.sh
+```
+
+A GitHub Action runs it, plus `shellcheck`, on every pull request.
+
 ## FAQ
 
 **Is this serious?** The chat, no. The underlying point, yes: an OCI
@@ -375,8 +406,8 @@ annotations inline. It also exercises an OCI 1.1 feature the way it was
 meant to be used: artifacts attached to a subject.
 
 **Why doesn't the client need oras or crane?** Everything the client does
-is three HTTP calls: PUT a manifest by digest, GET a referrers list, and
-DELETE a manifest. curl, jq, and sha256sum cover that, and openssl does
+is three kinds of HTTP call: PUT a manifest by digest, GET a referrers
+list, and DELETE a manifest. curl, jq, and sha256sum cover that, and openssl does
 the encryption. The empty config
 blob is uploaded once per room through the standard two-step blob upload.
 
