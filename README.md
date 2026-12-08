@@ -61,6 +61,22 @@ Either command takes a room name as a last argument if you don't want a
 random uuid. From a checkout, `./newroom.sh` and `./newroom.sh --plain` do
 the same and need only `curl` and `jq`.
 
+**Optional: no ghcr at all.** The commands above copy the published client
+image from ghcr.io into the room. If you would rather not depend on that,
+build the client from this repo and make the room from your own build:
+
+```sh
+git clone https://github.com/jdolitsky/ocirc && cd ocirc
+docker build -t ocirc . && docker save ocirc | ./newroom.sh --from -
+```
+
+Add `--plain` for an unencrypted room. Only the person creating the room
+needs the checkout. Friends still run the printed `docker run` line and
+pull from `tmp.cgruser.dev` alone. The room image is built for your
+machine's architecture, so a friend on a different one runs it emulated.
+This needs Docker 25 or newer, which is when `docker save` started writing
+an OCI layout.
+
 Or skip room creation and jump straight into a named room under
 `tmp.cgruser.dev/chat/`:
 
@@ -340,7 +356,8 @@ The image is `cgr.dev/chainguard/wolfi-base` plus `curl`, `jq`,
 `coreutils`, `rlwrap`, and `openssl`, and the shell scripts in this repo,
 squashed to a single layer via a multi-stage build. Neither the client nor
 `newroom.sh` needs any registry tooling. To make rooms from your own build,
-push it somewhere and set `OCIRC_IMAGE`. A GitHub
+pipe `docker save` into `./newroom.sh --from -` (see above), or push the
+build somewhere and set `OCIRC_IMAGE`. A GitHub
 Action publishes `ghcr.io/jdolitsky/ocirc:latest` (linux/amd64 + arm64) on
 every push to `main`.
 
